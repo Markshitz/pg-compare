@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <RootNamespace>PgCompare.Host</RootNamespace>
+    <AssemblyName>PgCompare.Host</AssemblyName>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Version>1.0.0</Version>
+    <Product>PG Compare</Product>
+    <Company>PG Compare</Company>
+    <Authors>PG Compare</Authors>
+    <AssemblyTitle>PG Compare</AssemblyTitle>
+    <Description>Compares PostgreSQL schema and rows between two servers after a migration. Listens on 127.0.0.1 only. The source database is never modified.</Description>
+    <Copyright>Copyright © 2026</Copyright>
+    <PgCompareDemo>true</PgCompareDemo>
+    <OutputType Condition="'$(PgCompareWindow)' == 'true'">WinExe</OutputType>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(PgCompareDemo)' == 'true'">
+    <DefineConstants>$(DefineConstants);PGCOMPARE_DEMO</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\PgCompare.Engine\PgCompare.Engine.csproj" />
+    <EmbeddedResource Include="DesktopPage.html" />
+    <TrimmerRootAssembly Include="PgCompare.Host" />
+    <TrimmerRootAssembly Include="PgCompare.Engine" />
+    <TrimmerRootAssembly Include="Npgsql" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>PgCompare.Engine</RootNamespace>
+    <AssemblyName>PgCompare.Engine</AssemblyName>
+    <Description>PostgreSQL schema and data comparison engine. No UI dependency.</Description>
+    <Version>1.0.0</Version>
+    <PgCompareDemo Condition="'$(PgCompareDemo)' == ''">true</PgCompareDemo>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(PgCompareDemo)' == 'true'">
+    <DefineConstants>$(DefineConstants);PGCOMPARE_DEMO</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Npgsql" Version="10.0.3" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(PgCompareDemo)' == 'true'">
+    <EmbeddedResource Include="..\..\fixtures\demo_src.sql" Link="fixtures\demo_src.sql" />
+    <EmbeddedResource Include="..\..\fixtures\demo_dst.sql" Link="fixtures\demo_dst.sql" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(PgCompareDemo)' != 'true'">
+    <Compile Remove="DemoSeeder.cs" />
+  </ItemGroup>
+</Project>

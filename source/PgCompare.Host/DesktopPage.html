@@ -1,0 +1,612 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PG Compare</title>
+  <style>
+    :root {
+      --bg: #10141c; --surface: #181e2a; --surface-2: #222a3a;
+      --ink: #e7edf5; --muted: #93a0b5; --line: #2e3a4e;
+      --accent: #c4a574; --accent-ink: #1a140c;
+      --ok: #7dcea0; --warn: #e0b15a; --bad: #e07a6a;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.45 "Segoe UI", sans-serif; }
+    main { max-width: 1100px; margin: 0 auto; padding: 24px 16px 64px; }
+    h1 { font-size: 32px; margin: 0; }
+    h2 { font-size: 18px; margin: 0 0 12px; }
+    p { margin: 6px 0; }
+    .kicker { font: 12px/1 ui-monospace, Consolas, monospace; letter-spacing: .14em; color: var(--accent); }
+    .muted { color: var(--muted); }
+    .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+    .grid { display: grid; gap: 16px; }
+    @media (min-width: 800px) { .two { grid-template-columns: 1fr 1fr; } }
+    article, .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+    label { display: block; color: var(--muted); font-size: 14px; }
+    .fields { display: grid; gap: 12px; }
+    @media (min-width: 640px) { .fields { grid-template-columns: 1fr 1fr; } .span2 { grid-column: span 2; } }
+    input, select, textarea {
+      width: 100%; margin-top: 4px; min-height: 44px; padding: 10px 12px;
+      border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); font: inherit;
+    }
+    textarea { min-height: 96px; font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+    button {
+      min-height: 44px; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line);
+      background: var(--surface-2); color: var(--ink); font-weight: 600; cursor: pointer;
+    }
+    button:disabled { opacity: .45; cursor: default; }
+    button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+    .check { display: flex; align-items: center; gap: 8px; min-height: 44px; color: var(--ink); }
+    .check input { width: auto; min-height: 0; margin: 0; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 8px; border-top: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--muted); background: var(--surface-2); }
+    .scroll { overflow: auto; border: 1px solid var(--line); border-radius: 12px; }
+    pre { white-space: pre-wrap; font: 12px/1.4 ui-monospace, Consolas, monospace; color: var(--muted); }
+    .banner { border: 1px solid color-mix(in srgb, var(--bad) 40%, var(--line)); background: var(--surface); border-radius: 10px; padding: 10px 12px; }
+    .steps { display: grid; gap: 8px; margin: 12px 0; }
+    @media (min-width: 800px) { .steps { grid-template-columns: repeat(4, 1fr); } }
+    .step { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px; }
+    .step b { display: block; color: var(--accent); font-size: 12px; letter-spacing: .08em; }
+  </style>
+</head>
+<body>
+<main>
+  <p class="kicker">SOURCE → DESTINATION</p>
+  <h1>PG Compare</h1>
+  <p class="muted">Compare server A (the original) with server B (after migration). Schema differences and rows that did not migrate are listed. A is only read. This page is served by the program on this PC. It does not use the internet.</p>
+  <p class="muted">On this computer, <span class="mono">localhost</span> is the PostgreSQL installed here. A server on another machine needs its real host name or IP.</p>
+
+  <section id="example" class="panel" style="margin-top:16px">
+    <div class="row" style="justify-content:space-between;margin-top:0">
+      <h2 style="margin:0">Example of a finished check</h2>
+      <button id="example-hide" type="button">Hide example</button>
+    </div>
+    <p class="muted">This is only an illustration. It is not connected to your servers, and nothing in it has been run.</p>
+    <div class="steps">
+      <div class="step"><b>1</b>Connect server A and server B. Pick one database on each.</div>
+      <div class="step"><b>2</b>Click Compare these databases, then Compare schema.</div>
+      <div class="step"><b>3</b>Compare data. Missing rows are rows that did not migrate.</div>
+      <div class="step"><b>4</b>Save scripts to C:\temp and read them before any fix.</div>
+    </div>
+    <div class="grid two">
+      <p class="panel">Server A · original<br><span class="mono">billing @ db-a:5432/billing</span><br><span class="ok">PostgreSQL 14</span></p>
+      <p class="panel">Server B · after migration<br><span class="mono">billing @ db-b:5432/billing</span><br><span class="warn">1 table is short a row</span></p>
+    </div>
+    <div class="scroll" style="margin-top:12px">
+      <table>
+        <thead><tr><th>Check</th><th>Server A</th><th>Server B</th></tr></thead>
+        <tbody>
+          <tr><td>Schema app</td><td>present</td><td class="ok">present</td></tr>
+          <tr><td>Table app.account</td><td>id, customer_id, balance</td><td class="ok">same columns</td></tr>
+          <tr><td>Row app.account id 2</td><td>customer 3, balance 5.50</td><td class="bad">did not migrate</td></tr>
+          <tr><td>Index app.account_customer</td><td>present</td><td class="bad">missing</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="muted">The repair script for that missing row would look like this. Saving it does not change either database.</p>
+    <pre>INSERT INTO "app"."account" ("id", "customer_id", "balance") VALUES ('2', '3', '5.50');</pre>
+  </section>
+
+  <p id="error" class="banner bad" hidden></p>
+
+  <section class="grid two" style="margin-top:16px">
+    <article>
+      <h2>Server A — original</h2>
+      <div id="source-fields"></div>
+      <div class="row"><button class="primary" id="source-connect" type="button">Connect and list databases</button></div>
+      <div id="source-pick"></div>
+    </article>
+    <article>
+      <h2>Server B — after migration</h2>
+      <label class="check"><input id="same" type="checkbox"> Another database on the source server</label>
+      <div id="dest-fields"></div>
+      <div class="row"><button class="primary" id="dest-connect" type="button">Connect and list databases</button></div>
+      <div id="dest-pick"></div>
+    </article>
+  </section>
+  <div class="row"><button class="primary" id="open" type="button" disabled>Compare these databases</button><button id="sample" type="button">Use test hosts</button><button id="cancel" type="button" hidden>Cancel</button></div>
+  <section id="work" hidden style="margin-top:20px"></section>
+  <section id="results" hidden style="margin-top:20px"></section>
+</main>
+<script>
+const state = {
+  source: blank(), destination: blank(),
+  sourceBrowse: null, destBrowse: null, same: false,
+  session: null, schemas: [], selected: [], confirm: "",
+  offerUpdates: false, offerSequences: false, tab: "schema", filter: "differences", mode: "exact", scripts: null
+};
+function blank() {
+  return { host: "", port: 5432, database: "", username: "", password: "", sslMode: "verifyFull" };
+}
+function explain(message) {
+  const text = (message || "").toLowerCase();
+  if (text.includes("certificate") || text.includes("ssl") || text.includes("tls")) return message + " A normal PostgreSQL 14 server often has TLS off. Set encryption to Prefer or No TLS.";
+  if (text.includes("28p01") || text.includes("password")) return message + " The user or password was rejected.";
+  if (text.includes("pg_hba") || text.includes("28000")) return message + " PostgreSQL refused this login. Allow the user in pg_hba.conf.";
+  if (text.includes("timeout") || text.includes("refused") || text.includes("no such host")) return message + " Check the host and that PostgreSQL is listening.";
+  return message;
+}
+function showError(message) {
+  const el = document.getElementById("error");
+  if (!message) { el.hidden = true; el.textContent = ""; return; }
+  el.hidden = false; el.textContent = message;
+}
+async function call(path, method, body) {
+  const response = await fetch(path, { method, headers: body ? { "content-type": "application/json" } : undefined, body: body ? JSON.stringify(body) : undefined });
+  const text = await response.text();
+  let parsed = {};
+  try { parsed = text ? JSON.parse(text) : {}; } catch { parsed = { error: text }; }
+  if (!response.ok) throw new Error(parsed.error || "Request failed.");
+  return parsed;
+}
+function fields(side) {
+  const profile = state[side];
+  const wrap = document.createElement("div");
+  wrap.className = "fields";
+  const spec = [
+    ["Host", "host", "text", "db.example.com or localhost"],
+    ["Port", "port", "number", ""],
+    ["User", "username", "text", ""],
+    ["Password", "password", "password", ""],
+  ];
+  for (const [label, key, type, placeholder] of spec) {
+    const lab = document.createElement("label");
+    lab.textContent = label;
+    const input = document.createElement("input");
+    input.type = type;
+    input.value = profile[key];
+    input.placeholder = placeholder;
+    input.autocomplete = "off";
+    input.addEventListener("input", () => {
+      profile[key] = type === "number" ? Number(input.value) || 5432 : input.value;
+      forgetComparison();
+      updateOpen();
+    });
+    lab.appendChild(input);
+    wrap.appendChild(lab);
+  }
+  const lab = document.createElement("label");
+  lab.className = "span2";
+  lab.textContent = "Encryption";
+  const select = document.createElement("select");
+  for (const [value, text] of [["verifyFull", "Verify certificate and hostname"], ["verifyCA", "Verify certificate only"], ["require", "Require encryption"], ["prefer", "Prefer encryption"], ["disable", "No TLS"]]) {
+    const option = document.createElement("option");
+    option.value = value; option.textContent = text; option.selected = profile.sslMode === value;
+    select.appendChild(option);
+  }
+  select.addEventListener("change", () => { profile.sslMode = select.value; forgetComparison(); refresh(); });
+  lab.appendChild(select);
+  wrap.appendChild(lab);
+  if (profile.sslMode === "prefer" || profile.sslMode === "disable") {
+    const note = document.createElement("p");
+    note.className = "muted span2";
+    note.textContent = profile.sslMode === "disable"
+      ? "TLS is off. That is normal for a PostgreSQL 14 server you already trust."
+      : "PostgreSQL 14 usually has no certificate. Prefer tries encryption, then connects anyway.";
+    wrap.appendChild(note);
+  }
+  return wrap;
+}
+function pick(browse, profile, onChange) {
+  const box = document.createElement("div");
+  const id = document.createElement("p");
+  id.className = "mono muted";
+  id.textContent = browse.identity.display;
+  box.appendChild(id);
+  const note = document.createElement("p");
+  note.className = browse.identity.supported ? "ok" : "bad";
+  note.textContent = browse.identity.supported
+    ? "PostgreSQL " + browse.identity.majorVersion + " is supported. No upgrade and no extra software."
+    : "PostgreSQL " + browse.identity.majorVersion + " is outside 14–18. Comparison will be refused.";
+  box.appendChild(note);
+  const lab = document.createElement("label");
+  lab.textContent = "Database";
+  const select = document.createElement("select");
+  for (const name of browse.databases) {
+    const option = document.createElement("option");
+    option.value = name; option.textContent = name; option.selected = profile.database === name;
+    select.appendChild(option);
+  }
+  select.addEventListener("change", () => { forgetComparison(); onChange(select.value); });
+  lab.appendChild(select);
+  box.appendChild(lab);
+  return box;
+}
+function payload(profile) {
+  return { host: profile.host, port: Number(profile.port) || 5432, database: profile.database, username: profile.username, password: profile.password, sslMode: profile.sslMode, connectTimeoutSeconds: 15, statementTimeoutMs: 0, lockTimeoutMs: 0 };
+}
+function updateOpen() {
+  const browse = state.same ? state.sourceBrowse : state.destBrowse;
+  const sameBlocked = state.same && state.source.database && state.source.database === state.destination.database;
+  document.getElementById("open").disabled = !(state.sourceBrowse && state.source.database && browse && state.destination.database && !sameBlocked);
+}
+function forgetComparison() {
+  const previous = state.session;
+  if (!previous && !state.scripts && !state.selected.length) return;
+  state.session = null;
+  state.schemas = [];
+  state.selected = [];
+  state.scripts = null;
+  state.confirm = "";
+  state.stamp = "";
+  if (previous && previous.id) call("/api/sessions/" + previous.id + "/cancel", "POST").catch(() => {});
+  renderWork();
+  renderResults();
+}
+function destinationProfile() {
+  if (!state.same) return state.destination;
+  return { ...state.source, database: state.destination.database };
+}
+async function connect(side) {
+  showError("");
+  forgetComparison();
+  const profile = side === "destination" && state.same ? { ...state.source, database: "" } : state[side];
+  if (!profile.host.trim() || !profile.username.trim()) { showError("Enter the host and user."); return; }
+  const button = document.getElementById(side === "source" ? "source-connect" : "dest-connect");
+  button.disabled = true; button.textContent = "Connecting…";
+  try {
+    const result = await call("/api/browse", "POST", payload({ ...profile, database: "" }));
+    if (side === "source") state.sourceBrowse = result; else state.destBrowse = result;
+    const names = result.databases || [];
+    if (!profile.database || !names.includes(profile.database)) {
+      const next = names.includes("postgres") ? "postgres" : (names[0] || "");
+      if (side === "source") state.source.database = next; else state.destination.database = next;
+    }
+    if (state.same && side === "source") {
+      const other = names.find((name) => name !== state.source.database) || "";
+      if (!state.destination.database || state.destination.database === state.source.database) state.destination.database = other;
+    }
+  } catch (error) { showError(explain(error.message)); }
+  finally { button.disabled = false; button.textContent = "Connect and list databases"; refresh(); }
+}
+function refresh() {
+  document.getElementById("source-fields").replaceChildren(fields("source"));
+  const destFields = document.getElementById("dest-fields");
+  const destConnect = document.getElementById("dest-connect");
+  document.getElementById("same").checked = state.same;
+  if (state.same) {
+    destFields.replaceChildren(Object.assign(document.createElement("p"), { className: "muted", textContent: "Uses the source host, user, and password. Pick a different database." }));
+    destConnect.hidden = true;
+  } else {
+    destFields.replaceChildren(fields("destination"));
+    destConnect.hidden = false;
+  }
+  const sourcePick = document.getElementById("source-pick");
+  sourcePick.replaceChildren();
+  if (state.sourceBrowse) {
+    sourcePick.appendChild(pick(state.sourceBrowse, state.source, (database) => {
+      state.source.database = database;
+      if (state.same && state.destination.database === database) {
+        state.destination.database = (state.sourceBrowse.databases || []).find((name) => name !== database) || "";
+      }
+      refresh();
+    }));
+  }
+  const destPick = document.getElementById("dest-pick");
+  destPick.replaceChildren();
+  const browse = state.same ? state.sourceBrowse : state.destBrowse;
+  if (browse) {
+    destPick.appendChild(pick(browse, state.destination, (database) => { state.destination.database = database; refresh(); }));
+  } else if (state.same) {
+    destPick.appendChild(Object.assign(document.createElement("p"), { className: "muted", textContent: "Connect the source first." }));
+  }
+  const sameBlocked = state.same && state.source.database && state.source.database === state.destination.database;
+  document.getElementById("open").disabled = !(state.sourceBrowse && state.source.database && browse && state.destination.database && !sameBlocked);
+  const example = document.getElementById("example");
+  if (example) example.hidden = Boolean(state.session && state.session.source);
+  updateOpen();
+  renderWork();
+  renderResults();
+}
+document.getElementById("same").addEventListener("change", (event) => {
+  state.same = event.target.checked;
+  forgetComparison();
+  if (state.same && state.sourceBrowse) {
+    state.destination.database = (state.sourceBrowse.databases || []).find((name) => name !== state.source.database) || "";
+  }
+  refresh();
+});
+document.getElementById("example-hide").addEventListener("click", () => { document.getElementById("example").hidden = true; });
+document.getElementById("sample").addEventListener("click", async () => {
+  const button = document.getElementById("sample");
+  button.disabled = true;
+  button.textContent = "Loading test hosts…";
+  showError("");
+  try {
+    state.same = false;
+    state.source = { host: "test-a", port: 5432, database: "billing", username: "reader", password: "", sslMode: "disable" };
+    state.destination = { host: "test-b", port: 5432, database: "billing", username: "reader", password: "", sslMode: "disable" };
+    state.sourceBrowse = await call("/api/browse", "POST", payload(state.source));
+    state.destBrowse = await call("/api/browse", "POST", payload(state.destination));
+    state.session = null;
+    state.schemas = [];
+    state.selected = [];
+    state.scripts = null;
+    state.confirm = "";
+    state.stamp = "";
+    refresh();
+  } catch (error) {
+    showError(explain(error.message));
+  } finally {
+    button.disabled = false;
+    button.textContent = "Use test hosts";
+  }
+});
+document.getElementById("source-connect").addEventListener("click", () => connect("source"));
+document.getElementById("dest-connect").addEventListener("click", () => connect("destination"));
+document.getElementById("open").addEventListener("click", async () => {
+  showError("");
+  const destination = destinationProfile();
+  if (state.same && state.source.database === destination.database) { showError("Pick two different databases."); return; }
+  const button = document.getElementById("open");
+  button.disabled = true;
+  try {
+    state.selected = [];
+    state.scripts = null;
+    state.confirm = "";
+    state.stamp = "";
+    state.session = await call("/api/sessions", "POST", { source: payload(state.source), destination: payload(destination) });
+    const shared = (state.session.sourceSchemas || []).filter((name) => (state.session.destinationSchemas || []).includes(name));
+    state.schemas = shared.length ? shared : (state.session.sourceSchemas || []);
+    state.tab = "schema";
+  } catch (error) { showError(explain(error.message)); }
+  finally { button.disabled = false; refresh(); }
+});
+document.getElementById("cancel").addEventListener("click", () => { if (state.session) call("/api/sessions/" + state.session.id + "/cancel", "POST").catch(() => {}); });
+
+function running() {
+  return state.session && !["idle", "error", "cancelled"].includes(state.session.phase);
+}
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+function renderWork() {
+  const root = document.getElementById("work");
+  const session = state.session;
+  document.getElementById("cancel").hidden = !running();
+  if (!session || !session.source) { root.hidden = true; root.replaceChildren(); return; }
+  root.hidden = false;
+  root.replaceChildren();
+  const cards = el("div", "grid two");
+  cards.append(el("p", "panel", "Source · " + session.source.display), el("p", "panel", "Destination · " + session.destination.display));
+  root.appendChild(cards);
+  if (session.repairBlocked) root.appendChild(el("p", "banner bad", "Repair is blocked. These connections are the same database, or the system identifier could not be read. The source is never modified."));
+  const schemas = el("div", "panel");
+  schemas.appendChild(el("p", "muted", "Schemas"));
+  const wrap = el("div", "row");
+  for (const name of session.sourceSchemas || []) {
+    const lab = el("label", "check");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = state.schemas.includes(name);
+    input.addEventListener("change", () => {
+      state.schemas = input.checked ? [...state.schemas, name] : state.schemas.filter((item) => item !== name);
+    });
+    lab.append(input, document.createTextNode(name));
+    wrap.appendChild(lab);
+  }
+  schemas.appendChild(wrap);
+  root.appendChild(schemas);
+  const actions = el("div", "row");
+  const schemaBtn = el("button", "primary", "Compare schema");
+  schemaBtn.disabled = !state.schemas.length || running();
+  schemaBtn.addEventListener("click", () => start("/schema", { schemas: state.schemas, schemaMap: {} }, "schema"));
+  const mode = document.createElement("select");
+  mode.style.width = "auto";
+  for (const [value, text] of [["exact", "Exact rows"], ["quick", "Quick counts only"]]) {
+    const option = document.createElement("option");
+    option.value = value; option.textContent = text; option.selected = state.mode === value;
+    mode.appendChild(option);
+  }
+  mode.addEventListener("change", () => { state.mode = mode.value; });
+  const dataBtn = el("button", "", "Compare data");
+  dataBtn.disabled = !session.schema || running();
+  dataBtn.addEventListener("click", () => start("/data", { mode: state.mode, batchSize: 2000, previewLimit: 40 }, "data"));
+  actions.append(schemaBtn, mode, dataBtn);
+  root.appendChild(actions);
+  if (running()) root.appendChild(el("p", "mono muted", (session.progress && session.progress.detail) || session.phase));
+}
+async function start(suffix, body, tab) {
+  showError("");
+  state.tab = tab;
+  try {
+    state.session = await call("/api/sessions/" + state.session.id + suffix, "POST", body);
+    refresh();
+  } catch (error) { showError(explain(error.message)); }
+}
+function table(headers, rows) {
+  const wrap = el("div", "scroll");
+  const node = document.createElement("table");
+  const head = document.createElement("tr");
+  for (const header of headers) head.appendChild(el("th", "", header));
+  const thead = document.createElement("thead");
+  thead.appendChild(head);
+  const body = document.createElement("tbody");
+  for (const row of rows) {
+    const tr = document.createElement("tr");
+    for (const cell of row) tr.appendChild(el("td", "", cell));
+    body.appendChild(tr);
+  }
+  node.append(thead, body);
+  wrap.appendChild(node);
+  return wrap;
+}
+function renderResults() {
+  const root = document.getElementById("results");
+  const session = state.session;
+  if (!session || !session.schema) { root.hidden = true; root.replaceChildren(); return; }
+  root.hidden = false;
+  root.replaceChildren();
+  const tabs = el("div", "row");
+  for (const name of ["schema", "data", "repair"]) {
+    const button = el("button", state.tab === name ? "primary" : "", name);
+    button.addEventListener("click", () => { state.tab = name; if (name === "repair" && !session.plan) buildPlan(); refresh(); });
+    tabs.appendChild(button);
+  }
+  root.appendChild(tabs);
+  if (state.tab === "schema") {
+    root.appendChild(el("p", session.schema.fullyMatched ? "ok" : "warn", session.schema.verdict));
+    const findings = (session.schema.findings || []).filter((finding) => state.filter === "all" || finding.kind !== "matching");
+    const filters = el("div", "row");
+    const diff = el("button", "", "Differences");
+    const all = el("button", "", "All");
+    diff.addEventListener("click", () => { state.filter = "differences"; refresh(); });
+    all.addEventListener("click", () => { state.filter = "all"; refresh(); });
+    filters.append(diff, all, el("span", "muted", findings.length + " shown"));
+    root.appendChild(filters);
+    root.appendChild(table(["Kind", "Object", "Detail"], findings.slice(0, 300).map((finding) => [
+      finding.kind,
+      finding.objectType + " " + finding.schema + "." + (finding.parent ? finding.parent + "." : "") + finding.name,
+      (finding.detail || "") + (finding.reportOnly ? " Report only." : "")
+    ])));
+  }
+  if (state.tab === "data" && session.data) {
+    root.appendChild(el("p", session.data.fullyMatched ? "ok" : "warn", session.data.verdict));
+    if (session.verification) root.appendChild(el("p", "muted", "Latest fresh check: " + session.verification.verdict));
+    root.appendChild(el("p", "muted", session.data.consistencyNote || ""));
+    root.appendChild(table(
+      ["Table", "Source", "Dest", "Match", "Missing", "Dest only", "Changed", "State"],
+      (session.data.tables || []).map((item) => [
+        item.mappedSchema + "." + item.table,
+        String(item.sourceCount ?? "—"),
+        String(item.destinationCount ?? "—"),
+        String(item.matching),
+        String(item.missingOnDestination),
+        String(item.destinationOnly),
+        String(item.changed),
+        item.completeness + (item.error ? " — " + item.error : "")
+      ])
+    ));
+  }
+  if (state.tab === "repair") {
+    const tools = el("div", "row");
+    const updates = el("label", "check");
+    const updateInput = document.createElement("input");
+    updateInput.type = "checkbox"; updateInput.checked = state.offerUpdates;
+    updateInput.addEventListener("change", () => { state.offerUpdates = updateInput.checked; });
+    updates.append(updateInput, document.createTextNode("Offer changed-row updates"));
+    const sequences = el("label", "check");
+    const sequenceInput = document.createElement("input");
+    sequenceInput.type = "checkbox"; sequenceInput.checked = state.offerSequences;
+    sequenceInput.addEventListener("change", () => { state.offerSequences = sequenceInput.checked; });
+    sequences.append(sequenceInput, document.createTextNode("Offer sequence advances"));
+    const planBtn = el("button", "", "Build repair plan");
+    planBtn.disabled = running();
+    planBtn.addEventListener("click", buildPlan);
+    tools.append(updates, sequences, planBtn);
+    root.appendChild(tools);
+    if (session.plan) {
+      root.appendChild(el("p", "muted", session.plan.backupNote || ""));
+      root.appendChild(el("p", "muted", session.plan.transactionNote || ""));
+      for (const action of session.plan.actions || []) {
+        const card = el("div", "panel");
+        const lab = el("label", "check");
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.disabled = !action.applySupported || session.repairBlocked;
+        input.checked = state.selected.includes(action.id);
+        input.addEventListener("change", () => {
+          state.selected = input.checked ? [...state.selected, action.id] : state.selected.filter((id) => id !== action.id);
+        });
+        lab.append(input, document.createTextNode(action.title + (action.applySupported ? "" : " — " + (action.blockReason || "not applied"))));
+        card.append(lab, el("pre", "", action.sqlPreview || ""));
+        root.appendChild(card);
+      }
+      const confirm = document.createElement("input");
+      confirm.placeholder = session.destination.database;
+      confirm.value = state.confirm;
+      confirm.addEventListener("input", () => { state.confirm = confirm.value; });
+      const lab = el("label", "", "Type the destination database name to approve");
+      lab.appendChild(confirm);
+      root.appendChild(lab);
+      const applyRow = el("div", "row");
+      const save = el("button", "", "Save scripts to C:\\temp");
+      save.disabled = running();
+      save.addEventListener("click", async () => {
+        try {
+          const written = await call("/api/sessions/" + state.session.id + "/scripts", "POST", { actionIds: state.selected });
+          state.scripts = written;
+          refresh();
+        } catch (error) { showError(explain(error.message)); }
+      });
+      const apply = el("button", "primary", "Apply selected fixes");
+      apply.disabled = running() || session.repairBlocked || !state.selected.length;
+      apply.addEventListener("click", async () => {
+        try {
+          state.session = await call("/api/sessions/" + state.session.id + "/apply", "POST", {
+            approve: true, confirmationDatabase: state.confirm, actionIds: state.selected,
+            includeChangedRowUpdates: state.offerUpdates, includeSequenceAdvances: state.offerSequences
+          });
+          state.tab = "repair";
+          refresh();
+        } catch (error) { showError(explain(error.message)); }
+      });
+      const verify = el("button", "", "Verify with a fresh comparison");
+      verify.disabled = running() || !session.repair;
+      verify.addEventListener("click", async () => {
+        state.tab = "data";
+        try { state.session = await call("/api/sessions/" + state.session.id + "/verify", "POST"); refresh(); }
+        catch (error) { showError(explain(error.message)); }
+      });
+      applyRow.append(save, apply, verify);
+      root.appendChild(applyRow);
+      if (state.scripts && state.scripts.directory) {
+        const saved = el("div", "panel");
+        saved.appendChild(el("p", "", "Scripts saved. Nothing was executed."));
+        saved.appendChild(el("p", "mono", state.scripts.directory));
+        for (const file of state.scripts.files || []) saved.appendChild(el("p", "muted", file));
+        root.appendChild(saved);
+      }
+    }
+    if (session.repair) {
+      const box = el("div", "panel");
+      box.appendChild(el("p", "", session.repair.summary || ""));
+      for (const outcome of session.repair.outcomes || []) {
+        box.appendChild(el("p", "muted", outcome.title + ": " + outcome.status + ". Inserted " + outcome.inserted + ", skipped " + outcome.skipped + ", conflicted " + outcome.conflicted + ", failed " + outcome.failed + "." + (outcome.error ? " " + outcome.error : "")));
+      }
+      root.appendChild(box);
+    }
+  }
+}
+async function buildPlan() {
+  showError("");
+  try {
+    state.session = await call("/api/sessions/" + state.session.id + "/plan", "POST", { id: state.session.id, offerChangedRowUpdates: state.offerUpdates, offerSequenceAdvances: state.offerSequences });
+    state.selected = (state.session.plan.actions || []).filter((action) => action.selectedByDefault && action.applySupported).map((action) => action.id);
+    state.tab = "repair";
+    refresh();
+  } catch (error) { showError(explain(error.message)); }
+}
+setInterval(async () => {
+  if (!running()) return;
+  try {
+    const id = state.session && state.session.id;
+    if (!id) return;
+    const next = await call("/api/sessions/" + id, "GET");
+    if (!state.session || state.session.id !== id) return;
+    const stamp = [next.phase, next.error || "", next.schema ? 1 : 0, next.data ? 1 : 0, next.plan ? 1 : 0, next.repair ? 1 : 0, next.verification ? 1 : 0].join("|");
+    state.session = next;
+    if (next.error) showError(next.error);
+    if (stamp === state.stamp) {
+      const note = document.querySelector("#work .mono");
+      if (note) note.textContent = (next.progress && next.progress.detail) || next.phase;
+      return;
+    }
+    state.stamp = stamp;
+    if (next.plan && !state.selected.length) {
+      state.selected = (next.plan.actions || []).filter((action) => action.selectedByDefault && action.applySupported).map((action) => action.id);
+    }
+    renderWork();
+    renderResults();
+  } catch (error) { showError(error.message); }
+}, 700);
+refresh();
+</script>
+</body>
+</html>
