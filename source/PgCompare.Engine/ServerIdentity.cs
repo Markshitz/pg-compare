@@ -78,15 +78,23 @@ public sealed record ServerIdentity
         await reader.DisposeAsync();
 
         long? systemId = null;
+        // The session runs inside one transaction and a failed statement aborts it. A savepoint lets a role that may not
+        // call pg_control_system() still connect; repair is then blocked, as intended, instead of every query failing.
+        await using (var save = new NpgsqlCommand("SAVEPOINT pgcmp_probe", connection))
+            await save.ExecuteNonQueryAsync(cancellationToken);
         try
         {
             var raw = await new NpgsqlCommand("SELECT system_identifier FROM pg_catalog.pg_control_system()", connection)
                 .ExecuteScalarAsync(cancellationToken);
             if (raw is not null and not DBNull) systemId = Convert.ToInt64(raw);
+            await using var release = new NpgsqlCommand("RELEASE SAVEPOINT pgcmp_probe", connection);
+            await release.ExecuteNonQueryAsync(cancellationToken);
         }
         catch (PostgresException)
         {
             systemId = null;
+            await using var back = new NpgsqlCommand("ROLLBACK TO SAVEPOINT pgcmp_probe", connection);
+            await back.ExecuteNonQueryAsync(cancellationToken);
         }
 
         return identity with { SystemIdentifier = systemId };

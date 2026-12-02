@@ -43,7 +43,7 @@ public static class RepairApplier
         var fresh = SchemaComparer.Compare(freshSource, freshDestination, scope);
         if (!string.Equals(fresh.Fingerprint, plan.Fingerprint, StringComparison.Ordinal))
             throw new InvalidOperationException("Schema fingerprint changed since the plan was built. The plan is stale. Run a fresh comparison. No changes were made.");
-        await RestartAsync(destination.Connection, cancellationToken);
+        await ResetSessionAsync(destination.Connection, cancellationToken);
 
         var selected = request.ActionIds.ToHashSet(StringComparer.Ordinal);
         var chosen = plan.Actions.Where(item => selected.Contains(item.Id)).ToList();
@@ -74,6 +74,19 @@ public static class RepairApplier
                 break;
             }
             index++;
+            // Do not run an action whose prerequisite failed: its rows or constraints would only fail or leave orphans.
+            var failedParent = action.DependsOn.FirstOrDefault(id => outcomes.Any(item => item.ActionId == id && item.Status is "failed" or "cancelled"));
+            if (failedParent is not null)
+            {
+                outcomes.Add(new ActionOutcome
+                {
+                    ActionId = action.Id,
+                    Title = action.Title,
+                    Status = "skipped",
+                    Notes = { "Skipped because " + failedParent + " did not apply." },
+                });
+                continue;
+            }
             progress?.Report(new EngineProgress { Phase = "Repair", Detail = action.Title, Completed = index - 1, Total = order.Count });
             try
             {
@@ -95,7 +108,7 @@ public static class RepairApplier
         }
 
         var failed = outcomes.Count(item => item.Status == "failed");
-        var rowProblems = outcomes.Any(item => item.Status == "partial" || item.Failed > 0 || item.Conflicted > 0 || item.Stale > 0);
+        var rowProblems = outcomes.Any(item => item.Status is "partial" or "skipped" || item.Failed > 0 || item.Conflicted > 0 || item.Stale > 0);
         var problems = failed > 0 || rowProblems;
         var partial = (problems || cancelled) && outcomes.Any(item => item.Status is "applied" or "partial");
         var summary = cancelled
@@ -190,6 +203,18 @@ public static class RepairApplier
         await begin.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    // The catalog reads ran with search_path set to pg_catalog so that definitions come back fully qualified. The writes
+    // must run with the database's own search_path, because triggers and defaults may name tables without a schema.
+    // RESET runs outside a transaction block so a later ROLLBACK cannot undo it.
+    private static async Task ResetSessionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
+    {
+        foreach (var sql in new[] { "COMMIT", "RESET search_path", "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE" })
+        {
+            await using var cmd = new NpgsqlCommand(sql, connection);
+            await cmd.ExecuteNonQueryAsync(cancellationToken);
+        }
+    }
+
     private static async Task RunSqlAsync(NpgsqlConnection connection, string sql, CancellationToken cancellationToken)
     {
         await using var cmd = new NpgsqlCommand(sql, connection) { CommandTimeout = 0 };
@@ -199,7 +224,7 @@ public static class RepairApplier
     private static async Task InsertAsync(PgSession source, PgSession destination, RepairAction action, DatabaseInventory sourceInventory, CompareScope scope, ActionOutcome outcome, CancellationToken cancellationToken)
     {
         var sourceTable = sourceInventory.Tables.First(item => scope.Map(item.Schema) == action.TableSchema && item.Name == action.TableName);
-        var columns = sourceTable.Columns.Where(item => item.Generated != "s").OrderBy(item => item.Position).ToList();
+        var columns = sourceTable.Columns.Where(item => string.IsNullOrEmpty(item.Generated)).OrderBy(item => item.Position).ToList();
         // Stream the spill file: it can hold millions of rows.
         var rows = File.ReadLines(action.SpillFile!)
             .Where(line => line.Length > 0)
@@ -218,7 +243,7 @@ public static class RepairApplier
         var overriding = always ? " OVERRIDING SYSTEM VALUE" : "";
         var insertSql = "INSERT INTO " + Ident.Qualify(action.TableSchema!, action.TableName!) + " (" + insertColumns + ")" + overriding + " VALUES (" + insertValues + ")";
         var existsSql = "SELECT 1 FROM " + Ident.Qualify(action.TableSchema!, action.TableName!) + " WHERE " + string.Join(" AND ", keyColumns.Select((item, index) => Ident.Quote(item.Name) + " = " + BindKey(item, "@k" + index)));
-        var sourceSql = "SELECT " + string.Join(", ", columns.Select(item => Ident.Quote(item.Name))) + " FROM " + Ident.Qualify(sourceTable.Schema, sourceTable.Name) + " WHERE " + string.Join(" AND ", keyColumns.Select((item, index) => Ident.Quote(item.Name) + " = " + BindKey(item, "@k" + index)));
+        var sourceSql = "SELECT " + string.Join(", ", columns.Select(SelectExpression)) + " FROM " + Ident.Qualify(sourceTable.Schema, sourceTable.Name) + " WHERE " + string.Join(" AND ", keyColumns.Select((item, index) => Ident.Quote(item.Name) + " = " + BindKey(item, "@k" + index)));
 
         foreach (var row in rows)
         {
@@ -282,7 +307,7 @@ public static class RepairApplier
             .Select(line => JsonSerializer.Deserialize<DataComparer.SpillRow>(line)!)
             .Where(row => row.Kind == "changed");
         var keyColumns = rows.First().Keys;
-        var writable = sourceTable.Columns.Where(item => item.Generated != "s" && keyColumns.All(key => key.Name != item.Name)).OrderBy(item => item.Position).ToList();
+        var writable = sourceTable.Columns.Where(item => string.IsNullOrEmpty(item.Generated) && keyColumns.All(key => key.Name != item.Name)).OrderBy(item => item.Position).ToList();
         foreach (var key in keyColumns)
         {
             if (!SafeType.IsMatch(key.FormattedType))
@@ -302,7 +327,7 @@ public static class RepairApplier
                     await ReleaseAsync(destination.Connection, cancellationToken);
                     continue;
                 }
-                var sourceSql = "SELECT " + string.Join(", ", written.Select(item => Ident.Quote(item.Name))) +
+                var sourceSql = "SELECT " + string.Join(", ", written.Select(SelectExpression)) +
                                 " FROM " + Ident.Qualify(sourceTable.Schema, sourceTable.Name) +
                                 " WHERE " + string.Join(" AND ", row.Keys.Select((item, index) => Ident.Quote(item.Name) + " = " + BindKey(item, "@k" + index)));
                 await using var read = new NpgsqlCommand(sourceSql, source.Connection) { CommandTimeout = 0 };
@@ -368,7 +393,7 @@ public static class RepairApplier
         }
         finally
         {
-            await using var begin = new NpgsqlCommand("BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE", connection);
+            await using var begin = new NpgsqlCommand("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE", connection);
             await begin.ExecuteNonQueryAsync(CancellationToken.None);
         }
     }
@@ -382,9 +407,17 @@ public static class RepairApplier
         var parameter = command.Parameters.AddWithValue(name, value);
         if (column.TypeName == "json") parameter.NpgsqlDbType = NpgsqlDbType.Json;
         if (column.TypeName == "jsonb") parameter.NpgsqlDbType = NpgsqlDbType.Jsonb;
-        // Enum values are read as text. Send them untyped so PostgreSQL infers the enum type from the column.
-        if (column.TypeType == 'e') parameter.NpgsqlDbType = NpgsqlDbType.Unknown;
+        // Sent untyped, so PostgreSQL infers the column's type from the text.
+        if (NeedsText(column)) parameter.NpgsqlDbType = NpgsqlDbType.Unknown;
     }
+
+    // These types are read as text and sent back untyped: Npgsql's .NET types cannot hold every value (numeric has more
+    // digits than decimal, and a timetz offset cannot be written back through DateTimeOffset) and enum values arrive as text.
+    private static bool NeedsText(ColumnInfo column) =>
+        column.TypeType == 'e' || column.TypeCategory == "A" || column.TypeName is "numeric" or "timetz";
+
+    private static string SelectExpression(ColumnInfo column) =>
+        NeedsText(column) ? Ident.Quote(column.Name) + "::text" : Ident.Quote(column.Name);
 
     private static string BindKey(DataComparer.SpillKey key, string parameter) => key.TypeName switch
     {
@@ -396,7 +429,12 @@ public static class RepairApplier
     private static void BindKeys(NpgsqlCommand command, List<DataComparer.SpillKey> keys)
     {
         for (var i = 0; i < keys.Count; i++)
-            command.Parameters.AddWithValue("k" + i, (object?)keys[i].Canonical ?? DBNull.Value);
+        {
+            var canonical = keys[i].Canonical;
+            // Float keys are stored as the hex of their binary value, which PostgreSQL cannot cast back to a float.
+            if (canonical is not null && keys[i].TypeName is "float4" or "float8") canonical = Canonical.FloatText(keys[i].TypeName, canonical);
+            command.Parameters.AddWithValue("k" + i, (object?)canonical ?? DBNull.Value);
+        }
     }
 
     private static async Task<bool> ExistsAsync(NpgsqlConnection connection, string sql, List<DataComparer.SpillKey> keys, CancellationToken cancellationToken)
@@ -415,7 +453,8 @@ public static class RepairApplier
 
     private static async Task RollbackToAsync(NpgsqlConnection connection)
     {
-        await using var cmd = new NpgsqlCommand("ROLLBACK TO SAVEPOINT pgcmp_row", connection);
+        // ROLLBACK TO keeps the savepoint defined, so release it too or one subtransaction piles up per failed row.
+        await using var cmd = new NpgsqlCommand("ROLLBACK TO SAVEPOINT pgcmp_row; RELEASE SAVEPOINT pgcmp_row", connection);
         await cmd.ExecuteNonQueryAsync(CancellationToken.None);
     }
 
@@ -425,7 +464,7 @@ public static class RepairApplier
         {
             await using var cmd = new NpgsqlCommand("ROLLBACK", connection);
             await cmd.ExecuteNonQueryAsync(CancellationToken.None);
-            await using var begin = new NpgsqlCommand("BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE", connection);
+            await using var begin = new NpgsqlCommand("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE", connection);
             await begin.ExecuteNonQueryAsync(CancellationToken.None);
         }
         catch

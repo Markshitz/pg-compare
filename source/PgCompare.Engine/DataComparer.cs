@@ -148,7 +148,9 @@ public static class DataComparer
         }
         if (table.Kind is 'v' or 'm')
         {
-            result.Completeness = Completeness.Blocked;
+            // A plain view holds no data, so it cannot stop a schema from being fully matched. Materialized view
+            // contents are not compared, so those stay blocked.
+            result.Completeness = table.Kind == 'v' ? Completeness.Complete : Completeness.Blocked;
             result.Notes.Add(table.Kind == 'm'
                 ? "Materialized view contents are not compared in this release."
                 : "Views are not data-compared; compare the underlying tables.");
@@ -186,7 +188,18 @@ public static class DataComparer
             result.SourceCount = await TryCountAsync(source.Connection, table.Schema, table.Name, cancellationToken);
             result.DestinationCount = await TryCountAsync(destination.Connection, mappedSchema, table.Name, cancellationToken);
             if (options.QuickFingerprints && result.Completeness != Completeness.Failed)
-                await FingerprintAsync(source, destination, table, destinationTable, mappedSchema, result, options, cancellationToken);
+            {
+                try
+                {
+                    await FingerprintAsync(source, destination, table, destinationTable, mappedSchema, result, options, cancellationToken);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    result.Notes.Add("Chunk fingerprints failed for this table: " + PgErrors.Describe(ex));
+                    await RecoverReadTransactionAsync(source.Connection);
+                    await RecoverReadTransactionAsync(destination.Connection);
+                }
+            }
             if (result.Completeness == Completeness.Complete)
                 result.Completeness = Completeness.Partial;
             result.Notes.Add("Quick check does not prove that row contents are equal.");
@@ -753,12 +766,26 @@ public static class DataComparer
     {
         try
         {
+            // A savepoint keeps one failed count from aborting the read transaction for every later table.
+            await using (var save = new NpgsqlCommand("SAVEPOINT pgcmp_count", connection))
+                await save.ExecuteNonQueryAsync(cancellationToken);
             await using var cmd = new NpgsqlCommand("SELECT count(*) FROM " + Ident.Qualify(schema, table), connection) { CommandTimeout = 0 };
-            var value = await cmd.ExecuteScalarAsync(cancellationToken);
-            return Convert.ToInt64(value);
+            var count = Convert.ToInt64(await cmd.ExecuteScalarAsync(cancellationToken));
+            await using var release = new NpgsqlCommand("RELEASE SAVEPOINT pgcmp_count", connection);
+            await release.ExecuteNonQueryAsync(cancellationToken);
+            return count;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            try
+            {
+                await using var back = new NpgsqlCommand("ROLLBACK TO SAVEPOINT pgcmp_count", connection);
+                await back.ExecuteNonQueryAsync(CancellationToken.None);
+            }
+            catch
+            {
+                // Not inside a transaction or the connection is gone; the count simply stays unknown.
+            }
             return null;
         }
     }

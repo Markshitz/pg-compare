@@ -244,12 +244,7 @@ public static class Reports
                 return "decode('" + value + "', 'hex')";
             case "float4":
             case "float8":
-                if (value is "NaN" or "Infinity" or "-Infinity" or "0") return SqlText.QuoteLiteral(value);
-                var bytes = Convert.FromHexString(value);
-                if (BitConverter.IsLittleEndian) Array.Reverse(bytes);
-                return SqlText.QuoteLiteral(typeName == "float4"
-                    ? BitConverter.ToSingle(bytes, 0).ToString("R", CultureInfo.InvariantCulture)
-                    : BitConverter.ToDouble(bytes, 0).ToString("R", CultureInfo.InvariantCulture));
+                return SqlText.QuoteLiteral(Canonical.FloatText(typeName, value));
             default:
                 return SqlText.QuoteLiteral(value);
         }
@@ -347,6 +342,10 @@ public static class Reports
     private static string CsvCell(string? value)
     {
         var text = value ?? "";
+        // Spreadsheet programs run a cell that starts with = + - or @ as a formula. Database content is not trusted, so
+        // such cells get a leading apostrophe (plain numbers such as -5 are left alone).
+        if (text.Length > 0 && "=+-@\t\r".Contains(text[0]) && !decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out _))
+            text = "'" + text;
         if (text.Contains('"') || text.Contains(',') || text.Contains('\n') || text.Contains('\r'))
             return "\"" + text.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
         return text;

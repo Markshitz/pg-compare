@@ -11,7 +11,7 @@
     <AssemblyTitle>PG Compare</AssemblyTitle>
     <Description>Compares PostgreSQL schema and rows between two servers after a migration. Listens on 127.0.0.1 only. The source database is never modified.</Description>
     <Copyright>Copyright © 2026</Copyright>
-    <PgCompareDemo>true</PgCompareDemo>
+    <PgCompareDemo Condition="'$(PgCompareDemo)' == ''">false</PgCompareDemo>
     <OutputType Condition="'$(PgCompareWindow)' == 'true'">WinExe</OutputType>
   </PropertyGroup>
   <PropertyGroup Condition="'$(PgCompareDemo)' == 'true'">

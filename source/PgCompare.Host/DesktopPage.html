@@ -224,6 +224,8 @@ function updateOpen() {
   document.getElementById("open").disabled = !(state.sourceBrowse && state.source.database && browse && state.destination.database && !sameBlocked);
 }
 function forgetComparison() {
+  // Editing a field while a comparison or repair runs must not cancel it and drop its results.
+  if (running()) return;
   const previous = state.session;
   if (!previous && !state.scripts && !state.selected.length) return;
   state.session = null;
@@ -452,13 +454,14 @@ function renderResults() {
   root.appendChild(tabs);
   if (state.tab === "schema") {
     root.appendChild(el("p", session.schema.fullyMatched ? "ok" : "warn", session.schema.verdict));
+    for (const warning of session.schema.warnings || []) root.appendChild(el("p", "warn", warning));
     const findings = (session.schema.findings || []).filter((finding) => state.filter === "all" || finding.kind !== "matching");
     const filters = el("div", "row");
     const diff = el("button", "", "Differences");
     const all = el("button", "", "All");
     diff.addEventListener("click", () => { state.filter = "differences"; refresh(); });
     all.addEventListener("click", () => { state.filter = "all"; refresh(); });
-    filters.append(diff, all, el("span", "muted", findings.length + " shown"));
+    filters.append(diff, all, el("span", "muted", Math.min(findings.length, 300) + " of " + findings.length + " shown"));
     root.appendChild(filters);
     root.appendChild(table(["Kind", "Object", "Detail"], findings.slice(0, 300).map((finding) => [
       finding.kind,
@@ -470,6 +473,7 @@ function renderResults() {
     root.appendChild(el("p", session.data.fullyMatched ? "ok" : "warn", session.data.verdict));
     if (session.verification) root.appendChild(el("p", "muted", "Latest fresh check: " + session.verification.verdict));
     root.appendChild(el("p", "muted", session.data.consistencyNote || ""));
+    for (const warning of session.data.warnings || []) if (warning !== session.data.consistencyNote) root.appendChild(el("p", "muted", warning));
     root.appendChild(table(
       ["Table", "Source", "Dest", "Match", "Missing", "Dest only", "Changed", "State"],
       (session.data.tables || []).map((item) => [
@@ -480,7 +484,7 @@ function renderResults() {
         String(item.missingOnDestination),
         String(item.destinationOnly),
         String(item.changed),
-        item.completeness + (item.error ? " — " + item.error : "")
+        item.completeness + (item.error ? " — " + item.error : "") + ((item.notes || []).length ? " — " + item.notes.join(" ") : "")
       ])
     ));
   }
@@ -504,6 +508,7 @@ function renderResults() {
     if (session.plan) {
       root.appendChild(el("p", "muted", session.plan.backupNote || ""));
       root.appendChild(el("p", "muted", session.plan.transactionNote || ""));
+      for (const warning of session.plan.warnings || []) if (warning !== session.plan.backupNote && warning !== session.plan.transactionNote) root.appendChild(el("p", "warn", warning));
       for (const action of session.plan.actions || []) {
         const card = el("div", "panel");
         const lab = el("label", "check");
@@ -568,7 +573,7 @@ function renderResults() {
       const box = el("div", "panel");
       box.appendChild(el("p", "", session.repair.summary || ""));
       for (const outcome of session.repair.outcomes || []) {
-        box.appendChild(el("p", "muted", outcome.title + ": " + outcome.status + ". Inserted " + outcome.inserted + ", skipped " + outcome.skipped + ", conflicted " + outcome.conflicted + ", failed " + outcome.failed + "." + (outcome.error ? " " + outcome.error : "")));
+        box.appendChild(el("p", "muted", outcome.title + ": " + outcome.status + ". Inserted " + outcome.inserted + ", skipped " + outcome.skipped + ", conflicted " + outcome.conflicted + ", failed " + outcome.failed + ", updated " + outcome.updated + ", stale " + outcome.stale + "." + (outcome.error ? " " + outcome.error : "") + ((outcome.notes || []).length ? " " + outcome.notes.slice(0, 3).join(" ") : "")));
       }
       root.appendChild(box);
     }

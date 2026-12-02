@@ -4,7 +4,7 @@
     <AssemblyName>PgCompare.Engine</AssemblyName>
     <Description>PostgreSQL schema and data comparison engine. No UI dependency.</Description>
     <Version>1.0.0</Version>
-    <PgCompareDemo Condition="'$(PgCompareDemo)' == ''">true</PgCompareDemo>
+    <PgCompareDemo Condition="'$(PgCompareDemo)' == ''">false</PgCompareDemo>
   </PropertyGroup>
   <PropertyGroup Condition="'$(PgCompareDemo)' == 'true'">
     <DefineConstants>$(DefineConstants);PGCOMPARE_DEMO</DefineConstants>

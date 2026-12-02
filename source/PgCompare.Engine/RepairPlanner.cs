@@ -166,13 +166,12 @@ public static class RepairPlanner
                     action.BlockReason = "Blocked by a foreign-key cycle. Insert these rows yourself, or make the constraints deferrable outside this release.";
                 }
             }
-            else
+
+            // Order the tables that are not part of a cycle, even when another part of the schema has one.
+            foreach (var edge in fkEdges.Where(item => !cyclic.Contains(item.Dependent) && !cyclic.Contains(item.DependsOn)))
             {
-                foreach (var edge in fkEdges)
-                {
-                    var child = actions.First(item => item.Id == edge.Dependent);
-                    if (!child.DependsOn.Contains(edge.DependsOn)) child.DependsOn.Add(edge.DependsOn);
-                }
+                var child = actions.First(item => item.Id == edge.Dependent);
+                if (!child.DependsOn.Contains(edge.DependsOn)) child.DependsOn.Add(edge.DependsOn);
             }
 
             if (options.OfferChangedRowUpdates)
@@ -222,6 +221,7 @@ public static class RepairPlanner
             actions.Add(indexAction);
         }
 
+        var foreignKeyActions = new List<(RepairAction Action, ConstraintInfo Constraint)>();
         foreach (var finding in schema.Findings.Where(item => item.Kind == FindingKind.MissingOnDestination && item.ObjectType == "constraint" && item.Repairable))
         {
             var constraint = sourceInventory.Constraints.FirstOrDefault(item => scope.Map(item.Schema) == finding.Schema && item.Table == finding.Parent && item.Name == finding.Name);
@@ -239,6 +239,22 @@ public static class RepairPlanner
             constraintAction.TableSchema = finding.Schema;
             constraintAction.TableName = constraint.Table;
             actions.Add(constraintAction);
+            if (constraint.Type == 'f') foreignKeyActions.Add((constraintAction, constraint));
+        }
+
+        // A foreign key needs the key it points at: a primary key or unique constraint that this plan adds, and the
+        // referenced table when this plan creates it. Without these edges the order would depend on the constraint names.
+        foreach (var (fkAction, fk) in foreignKeyActions)
+        {
+            var referencedSchema = fk.ReferencedSchema ?? fk.Schema;
+            var referencedTable = TableId(scope.Map(referencedSchema), fk.ReferencedTable ?? "");
+            if (createdTables.Contains(referencedTable) && !fkAction.DependsOn.Contains("table:" + referencedTable))
+                fkAction.DependsOn.Add("table:" + referencedTable);
+            foreach (var key in sourceInventory.Constraints.Where(item => item.Schema == referencedSchema && item.Table == fk.ReferencedTable && item.Type is 'p' or 'u'))
+            {
+                var keyId = "constraint:" + scope.Map(key.Schema) + "." + key.Table + "." + key.Name;
+                if (actions.Any(item => item.Id == keyId) && !fkAction.DependsOn.Contains(keyId)) fkAction.DependsOn.Add(keyId);
+            }
         }
 
         if (options.OfferSequenceAdvances)
@@ -248,10 +264,13 @@ public static class RepairPlanner
             {
                 var dest = destinationInventory.Sequences.FirstOrDefault(item => item.Schema == scope.Map(sequence.Schema) && item.Name == sequence.Name);
                 if (dest is null) continue;
+                if ((sequence.Increment ?? "1").StartsWith('-')) continue;   // descending sequences are left alone
                 var qualified = Ident.Qualify(scope.Map(sequence.Schema), sequence.Name);
                 var table = Ident.Qualify(scope.Map(sequence.OwnedSchema ?? sequence.Schema), sequence.OwnedTable!);
                 var column = Ident.Quote(sequence.OwnedColumn!);
-                var sql = "SELECT setval(" + SqlText.QuoteLiteral(scope.Map(sequence.Schema) + "." + sequence.Name) + "::regclass, GREATEST((SELECT last_value FROM " + qualified + "), COALESCE((SELECT MAX(" + column + ") FROM " + table + "), 1)), true);";
+                // The sequence name is quoted inside the regclass literal, and an empty table leaves the sequence alone
+                // (the old COALESCE(..., 1) skipped the first value of a fresh sequence).
+                var sql = "SELECT setval(" + SqlText.QuoteLiteral(qualified) + "::regclass, GREATEST((SELECT last_value FROM " + qualified + "), s.m), true) FROM (SELECT MAX(" + column + ") AS m FROM " + table + ") s WHERE s.m IS NOT NULL;";
                 actions.Add(ActionOf("sequence:" + scope.Map(sequence.Schema) + "." + sequence.Name, RepairKind.AdvanceSequence, "sequence|" + sequence.Name,
                     "Advance sequence " + sequence.Name + " up to the destination max (never lower it)",
                     sql, selected: false, supported: true,

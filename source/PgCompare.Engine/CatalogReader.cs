@@ -46,6 +46,7 @@ public static class CatalogReader
         var inventory = new DatabaseInventory { Server = session.Identity, Schemas = schemas.ToList() };
         if (schemas.Count == 0) return inventory;
         var connection = session.Connection;
+        Task Try(DatabaseInventory target, string area, Func<Task> action) => TryAsync(connection, target, area, action);
         await Try(inventory, "schemas", () => ReadExistingSchemasAsync(connection, inventory, schemas, cancellationToken));
         await Try(inventory, "tables", () => ReadTablesAsync(connection, inventory, schemas, cancellationToken));
         await Try(inventory, "columns", () => ReadColumnsAsync(connection, inventory, schemas, cancellationToken));
@@ -61,15 +62,30 @@ public static class CatalogReader
         return inventory;
     }
 
-    private static async Task Try(DatabaseInventory inventory, string area, Func<Task> action)
+    // The session is one open transaction, and a failed query aborts it. A savepoint per area keeps one failure from
+    // turning every following area into a "current transaction is aborted" failure.
+    private static async Task TryAsync(NpgsqlConnection connection, DatabaseInventory inventory, string area, Func<Task> action)
     {
         try
         {
+            await using (var save = new NpgsqlCommand("SAVEPOINT pgcmp_area", connection))
+                await save.ExecuteNonQueryAsync();
             await action();
+            await using var release = new NpgsqlCommand("RELEASE SAVEPOINT pgcmp_area", connection);
+            await release.ExecuteNonQueryAsync();
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             inventory.Failures.Add($"{area}: {PgErrors.Describe(ex)}");
+            try
+            {
+                await using var back = new NpgsqlCommand("ROLLBACK TO SAVEPOINT pgcmp_area", connection);
+                await back.ExecuteNonQueryAsync();
+            }
+            catch
+            {
+                // The connection is unusable; the failure above is already recorded.
+            }
         }
     }
 
@@ -259,7 +275,7 @@ public static class CatalogReader
                    ix.indisunique,
                    ix.indisprimary,
                    ix.indpred IS NOT NULL,
-                   EXISTS (SELECT 1 FROM pg_catalog.pg_constraint con WHERE con.conindid = ix.indexrelid),
+                   EXISTS (SELECT 1 FROM pg_catalog.pg_constraint con WHERE con.conindid = ix.indexrelid AND con.conrelid = ix.indrelid),
                    {nulls},
                    (
                      SELECT COALESCE(array_agg(a.attname ORDER BY u.ord), ARRAY[]::name[])

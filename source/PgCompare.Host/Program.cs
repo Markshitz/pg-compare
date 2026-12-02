@@ -32,6 +32,18 @@ builder.Services.ConfigureHttpJsonOptions(options =>
 });
 
 var app = builder.Build();
+// Only answer requests addressed to this computer. A web page that tricks the browser into resolving its own name
+// to 127.0.0.1 (DNS rebinding) would otherwise be able to call this API.
+app.Use(async (context, next) =>
+{
+    if (context.Request.Host.Host is "127.0.0.1" or "localhost" or "[::1]")
+    {
+        await next();
+        return;
+    }
+    context.Response.StatusCode = StatusCodes.Status421MisdirectedRequest;
+    await context.Response.WriteAsync("PG Compare only answers requests addressed to 127.0.0.1 or localhost.");
+});
 var desktopPage = LoadDesktopPage();
 
 app.MapGet("/", () => Results.Content(desktopPage, "text/html; charset=utf-8"));

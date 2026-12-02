@@ -76,9 +76,10 @@ public sealed class MigrationWorkspace
     public async Task CompareSchemaAsync(CompareScope scope, IProgress<EngineProgress>? progress, CancellationToken cancellationToken)
     {
         EnsureConnected();
-        Scope = scope;
+        if (scope.Schemas.Count == 0) throw new InvalidOperationException("Select at least one schema to compare.");
         if (IsSample)
         {
+            Scope = scope;
             Schema = SampleHosts.Schema(SourceIdentity!, DestinationIdentity!);
             Plan = null;
             Data = null;
@@ -90,11 +91,17 @@ public sealed class MigrationWorkspace
         progress?.Report(new EngineProgress { Phase = "Schema", Detail = "Reading source catalog" });
         var sourceSchemas = scope.Schemas.ToList();
         var destinationSchemas = scope.Schemas.Select(scope.Map).Distinct().ToList();
-        SourceInventory = await CatalogReader.ReadAsync(sourceSession, sourceSchemas, cancellationToken);
+        var sourceInventory = await CatalogReader.ReadAsync(sourceSession, sourceSchemas, cancellationToken);
         progress?.Report(new EngineProgress { Phase = "Schema", Detail = "Reading destination catalog" });
-        DestinationInventory = await CatalogReader.ReadAsync(destinationSession, destinationSchemas, cancellationToken);
-        Schema = SchemaComparer.Compare(SourceInventory, DestinationInventory, scope);
+        var destinationInventory = await CatalogReader.ReadAsync(destinationSession, destinationSchemas, cancellationToken);
+        var schema = SchemaComparer.Compare(sourceInventory, destinationInventory, scope);
+        // Publish the results together, so a failed or cancelled read cannot leave a mix of old and new state.
+        Scope = scope;
+        SourceInventory = sourceInventory;
+        DestinationInventory = destinationInventory;
+        Schema = schema;
         Plan = null;
+        Data = null;
         Verification = null;
     }
 

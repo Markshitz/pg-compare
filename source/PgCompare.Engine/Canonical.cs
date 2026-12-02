@@ -153,7 +153,7 @@ public static class Canonical
         {
             SortKind.Int64 => Convert.ToInt64(left).CompareTo(Convert.ToInt64(right)),
             SortKind.Decimal => Convert.ToDecimal(left).CompareTo(Convert.ToDecimal(right)),
-            SortKind.Text => string.Compare(Convert.ToString(left), Convert.ToString(right), StringComparison.Ordinal),
+            SortKind.Text => CompareCodePoints(Convert.ToString(left) ?? "", Convert.ToString(right) ?? ""),
             SortKind.Bytes => CompareBytes((byte[])left, (byte[])right),
             SortKind.Bool => (Convert.ToBoolean(left) ? 1 : 0).CompareTo(Convert.ToBoolean(right) ? 1 : 0),
             SortKind.Date => Comparer<DateOnly>.Default.Compare(AsDate(left), AsDate(right)),
@@ -163,6 +163,33 @@ public static class Canonical
             SortKind.Float => CompareFloat(Convert.ToDouble(left), Convert.ToDouble(right)),
             _ => throw new InvalidOperationException("Unsupported sort."),
         };
+    }
+
+    // The server sorts text with COLLATE "C", which is UTF-8 byte order and therefore code point order. A UTF-16
+    // ordinal compare differs for characters above U+FFFF, so surrogates are moved above U+E000..U+FFFF first.
+    public static int CompareCodePoints(string left, string right)
+    {
+        var length = Math.Min(left.Length, right.Length);
+        for (var i = 0; i < length; i++)
+        {
+            if (left[i] == right[i]) continue;
+            return Remap(left[i]).CompareTo(Remap(right[i]));
+        }
+        return left.Length.CompareTo(right.Length);
+    }
+
+    private static int Remap(char c) => c >= 0xE000 ? c - 0x800 : c >= 0xD800 ? c + 0x2000 : c;
+
+    // Floats travel as text: NaN, Infinity, -Infinity and 0 literally, everything else as the hex of the binary send
+    // value. This turns that back into a number PostgreSQL can parse.
+    public static string FloatText(string typeName, string canonical)
+    {
+        if (canonical is "NaN" or "Infinity" or "-Infinity" or "0") return canonical;
+        var bytes = Convert.FromHexString(canonical);
+        if (BitConverter.IsLittleEndian) Array.Reverse(bytes);
+        return typeName == "float4"
+            ? BitConverter.ToSingle(bytes, 0).ToString("R", System.Globalization.CultureInfo.InvariantCulture)
+            : BitConverter.ToDouble(bytes, 0).ToString("R", System.Globalization.CultureInfo.InvariantCulture);
     }
 
     public static int CompareFloat(double left, double right)
