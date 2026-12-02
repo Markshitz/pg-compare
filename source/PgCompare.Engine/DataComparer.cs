@@ -36,7 +36,8 @@ public static class DataComparer
                 ? "Quick check uses counts and chunk fingerprints. A fingerprint match does not prove exact equality."
                 : "Quick check uses counts only. Equal counts do not prove exact equality.");
         warnings.Add("NULL and empty text are different. Text is not trimmed or case-folded. JSON is not reordered by PG Compare; jsonb uses PostgreSQL's own jsonb text, and json uses the stored text. " +
-                     "numeric text keeps scale, so 1.0 and 1.00 differ. Finite floats are compared by their binary send value; -0 equals 0 and all NaNs are equal, matching PostgreSQL.");
+                     "numeric text keeps scale, so 1.0 and 1.00 differ. Finite floats are compared by their binary send value; -0 equals 0 and all NaNs are equal, matching PostgreSQL. " +
+                     "Text, json, jsonb, bytea and array values larger than 64 KiB are compared by SHA-256 digest, so previews and exported rows show the digest and not the value.");
 
         var tables = sourceInventory.Tables
             .Where(table => scope.Schemas.Contains(table.Schema) && scope.IncludesTable(table.Schema, table.Name))
@@ -386,7 +387,7 @@ public static class DataComparer
                 Canonical.TryExpression(valueColumns[i], out var expression, out _);
                 var alias = "pgcmp_k" + i;
                 sorts.Add(expression + " AS " + alias);
-                orders.Add(alias + " COLLATE \"C\"");
+                orders.Add("(" + expression + ") COLLATE \"C\"");
                 kinds.Add(SortKind.Text);
             }
         }
@@ -394,10 +395,10 @@ public static class DataComparer
         {
             for (var i = 0; i < keyColumns.Count; i++)
             {
-                Canonical.TrySort(keyColumns[i], out var kind, out var select, out _);
+                Canonical.TrySort(keyColumns[i], out var kind, out var select, out var order);
                 var alias = "pgcmp_k" + i;
                 sorts.Add(select + " AS " + alias);
-                orders.Add(kind == SortKind.Text ? alias + " COLLATE \"C\"" : alias);
+                orders.Add(kind == SortKind.Text ? order : alias);
                 kinds.Add(kind);
             }
         }
@@ -575,7 +576,8 @@ public static class DataComparer
                     _ => other!.Values[i],
                 };
                 if (kind == "changed" && string.Equals(sourceValue, destValue, StringComparison.Ordinal)) continue;
-                columns.Add(new ColumnDiff { Column = plan.ValueColumns[i].Name, Source = sourceValue, Destination = destValue });
+                var valueColumn = plan.ValueColumns[i];
+                columns.Add(new ColumnDiff { Column = valueColumn.Name, Source = sourceValue, Destination = destValue, TypeName = valueColumn.TypeName, Generated = valueColumn.Generated, Identity = valueColumn.Identity });
             }
             var previewRow = new RowPreview { Kind = kind, Key = row.KeyDisplay, Columns = columns };
             if (preview.Count < previewLimit) preview.Add(previewRow);

@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace PgCompare.Engine;
 
 public sealed class RepairBuildOptions
@@ -58,6 +60,13 @@ public static class RepairPlanner
                     "Create table " + finding.Schema + "." + finding.Name, "The table is not an ordinary base table.", []));
                 continue;
             }
+            var blockReason = CreateTableBlockReason(table, destinationInventory);
+            if (blockReason is not null)
+            {
+                actions.Add(Blocked("table:" + finding.Schema + "." + finding.Name, RepairKind.CreateTable, finding.ObjectId,
+                    "Create table " + finding.Schema + "." + finding.Name, blockReason, []));
+                continue;
+            }
             var constraints = sourceInventory.Constraints.Where(item => item.Schema == table.Schema && item.Table == table.Name && item.Type is 'p' or 'u' or 'c').ToList();
             var sql = CreateTableSql(table, finding.Schema, constraints);
             var id = TableId(finding.Schema, finding.Name);
@@ -73,10 +82,12 @@ public static class RepairPlanner
             actions.Add(created);
         }
 
-        foreach (var finding in schema.Findings.Where(item => item.Kind == FindingKind.MissingOnDestination && item.ObjectType == "column"))
+        foreach (var finding in schema.Findings.Where(item => item.Kind == FindingKind.MissingOnDestination && item.ObjectType == "column" && item.Repairable))
         {
             var id = TableId(finding.Schema, finding.Parent ?? "");
             if (createdTables.Contains(id)) continue;
+            // ADD COLUMN works on ordinary and partitioned tables, not on views, materialized views, foreign tables or partitions.
+            if (!destinationInventory.Tables.Any(item => item.Schema == finding.Schema && item.Name == finding.Parent && (item.IsOrdinaryTable || item.IsPartitioned))) continue;
             var table = sourceInventory.Tables.FirstOrDefault(item => scope.Map(item.Schema) == finding.Schema && item.Name == finding.Parent);
             var column = table?.Columns.FirstOrDefault(item => item.Name == finding.Name);
             if (table is null || column is null)
@@ -84,7 +95,7 @@ public static class RepairPlanner
                 actions.Add(Blocked("column:" + id + "." + finding.Name, RepairKind.AddColumn, finding.ObjectId, "Add column " + finding.Name, "Column metadata is unavailable.", []));
                 continue;
             }
-            var nonemptyRisk = column.NotNull && column.Generated != "s" && column.Identity == "" && string.IsNullOrWhiteSpace(column.DefaultExpression);
+            var nonemptyRisk = column.NotNull && string.IsNullOrEmpty(column.Generated) && column.Identity == "" && string.IsNullOrWhiteSpace(column.DefaultExpression);
             var sql = "ALTER TABLE " + Ident.Qualify(finding.Schema, table.Name) + " ADD COLUMN " + ColumnSql(column) + ";";
             var action = ActionOf("column:" + id + "." + column.Name, RepairKind.AddColumn, finding.ObjectId,
                 "Add column " + id + "." + column.Name, sql, !nonemptyRisk, !nonemptyRisk, [],
@@ -188,8 +199,14 @@ public static class RepairPlanner
             }
         }
 
+        // An index or constraint can only be added to a table that exists on the destination or that this plan creates.
+        bool ParentAvailable(string parentSchema, string? parentTable) =>
+            createdTables.Contains(TableId(parentSchema, parentTable ?? "")) ||
+            destinationInventory.Tables.Any(item => item.Schema == parentSchema && item.Name == parentTable);
+
         foreach (var finding in schema.Findings.Where(item => item.Kind == FindingKind.MissingOnDestination && item.ObjectType == "index" && item.Repairable))
         {
+            if (!ParentAvailable(finding.Schema, finding.Parent)) continue;
             var index = sourceInventory.Indexes.FirstOrDefault(item => scope.Map(item.Schema) == finding.Schema && item.Table == finding.Parent && item.Name == finding.Name);
             var sql = index is null ? finding.SourceDefinition ?? "" : Ident.RewriteSchema(index.Definition, index.Schema, finding.Schema);
             var supported = index is not null && (index.Schema == finding.Schema || sql.Contains(Ident.Quote(finding.Schema) + ".", StringComparison.Ordinal) || sql.Contains(finding.Schema + ".", StringComparison.Ordinal));
@@ -209,12 +226,13 @@ public static class RepairPlanner
         {
             var constraint = sourceInventory.Constraints.FirstOrDefault(item => scope.Map(item.Schema) == finding.Schema && item.Table == finding.Parent && item.Name == finding.Name);
             if (constraint is null) continue;
+            if (!ParentAvailable(finding.Schema, constraint.Table)) continue;
             if (createdTables.Contains(TableId(finding.Schema, constraint.Table)) && constraint.Type is 'p' or 'u' or 'c') continue;
             var sql = "ALTER TABLE " + Ident.Qualify(finding.Schema, constraint.Table) + " ADD CONSTRAINT " + Ident.Quote(constraint.Name) + " " + Ident.RewriteSchema(constraint.Definition, constraint.Schema, finding.Schema) + ";";
             var depends = new List<string>();
             var tableKey = TableId(finding.Schema, constraint.Table);
             if (createdTables.Contains(tableKey)) depends.Add("table:" + tableKey);
-            var constraintAction = ActionOf("constraint:" + finding.Schema + "." + constraint.Name, RepairKind.AddConstraint, finding.ObjectId,
+            var constraintAction = ActionOf("constraint:" + finding.Schema + "." + constraint.Table + "." + constraint.Name, RepairKind.AddConstraint, finding.ObjectId,
                 "Add " + ConstraintLabel(constraint.Type) + " " + constraint.Name,
                 sql, true, true, depends,
                 ["Adding a constraint locks the table and validates existing rows. It does not disable other constraints."]);
@@ -266,14 +284,15 @@ public static class RepairPlanner
         var parts = table.Columns.OrderBy(column => column.Position).Select(ColumnSql).ToList();
         foreach (var constraint in constraints.OrderBy(item => item.Name, StringComparer.Ordinal))
             parts.Add("CONSTRAINT " + Ident.Quote(constraint.Name) + " " + constraint.Definition);
-        return "CREATE TABLE " + Ident.Qualify(destinationSchema, table.Name) + " (\n  " + string.Join(",\n  ", parts) + "\n);";
+        return "CREATE " + (table.Persistence == 'u' ? "UNLOGGED " : "") + "TABLE " + Ident.Qualify(destinationSchema, table.Name) + " (\n  " + string.Join(",\n  ", parts) + "\n);";
     }
 
     private static string ColumnSql(ColumnInfo column)
     {
         var text = Ident.Quote(column.Name) + " " + column.FormattedType;
-        if (column.Generated == "s")
-            return text + " GENERATED ALWAYS AS (" + column.DefaultExpression + ") STORED";
+        if (column.NonDefaultCollation && !string.IsNullOrEmpty(column.Collation)) text += " COLLATE " + Ident.Quote(column.Collation);
+        if (column.Generated is "s" or "v")
+            return text + " GENERATED ALWAYS AS (" + column.DefaultExpression + ") " + (column.Generated == "s" ? "STORED" : "VIRTUAL");
         if (column.Identity == "a") text += " GENERATED ALWAYS AS IDENTITY";
         else if (column.Identity == "d") text += " GENERATED BY DEFAULT AS IDENTITY";
         else if (!string.IsNullOrWhiteSpace(column.DefaultExpression)) text += " DEFAULT " + column.DefaultExpression;
@@ -289,6 +308,33 @@ public static class RepairPlanner
         'c' => "check constraint",
         _ => "constraint",
     };
+
+    private static readonly Regex NextvalCall = new(@"nextval\('(?<name>(?:[^']|'')+)'::regclass\)", RegexOptions.Compiled);
+
+    // CREATE TABLE copies column defaults and types verbatim, and repair never creates sequences or enum types. When the
+    // destination demonstrably lacks one of them the statement would fail, so the action is blocked with a clear reason.
+    // Only schemas that were read from the destination can be judged.
+    private static string? CreateTableBlockReason(TableInfo table, DatabaseInventory destination)
+    {
+        foreach (var column in table.Columns)
+        {
+            foreach (Match call in NextvalCall.Matches(column.DefaultExpression ?? ""))
+            {
+                var name = call.Groups["name"].Value.Replace("''", "'").Replace("\"", "");
+                var dot = name.IndexOf('.');
+                if (dot > 0 && destination.Schemas.Contains(name[..dot]) && !destination.Sequences.Any(item => name == item.Schema + "." + item.Name))
+                    return "Column " + column.Name + " defaults to nextval of sequence " + name + ", which does not exist on the destination. Repair does not create sequences. Create it first, then compare again.";
+            }
+            if (column.TypeType == 'e')
+            {
+                var type = column.FormattedType.Replace("\"", "");
+                var dot = type.IndexOf('.');
+                if (dot > 0 && destination.Schemas.Contains(type[..dot]) && !destination.Enums.Any(item => type == item.Schema + "." + item.Name))
+                    return "Column " + column.Name + " uses enum type " + column.FormattedType + ", which does not exist on the destination. Repair does not create types. Create it first, then compare again.";
+            }
+        }
+        return null;
+    }
 
     private static string TableId(string schema, string table) => schema + "." + table;
 

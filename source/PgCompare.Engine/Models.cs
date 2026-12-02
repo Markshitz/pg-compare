@@ -264,6 +264,10 @@ public sealed class ColumnDiff
     public string Column { get; set; } = "";
     public string? Source { get; set; }
     public string? Destination { get; set; }
+    // Column metadata carried into spill files so exported scripts can build typed literals.
+    public string? TypeName { get; set; }
+    public string? Generated { get; set; }
+    public string? Identity { get; set; }
 }
 
 public sealed class RowPreview

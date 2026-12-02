@@ -23,6 +23,17 @@ public static class Canonical
         "float4", "float8", "bytea",
     };
 
+    /// <summary>
+    /// Values larger than this many bytes are compared by SHA-256 digest. That keeps one row below
+    /// PostgreSQL's 1 GB message limit (error 54000) and keeps huge values out of client memory.
+    /// </summary>
+    public const int InlineLimit = 65536;
+    public const string DigestPrefix = "pgcmp-sha256:";
+
+    private static string TextExpression(string quoted, bool mayBeLarge) => mayBeLarge
+        ? $"CASE WHEN {quoted} IS NULL THEN NULL WHEN octet_length({quoted}::text) > {InlineLimit} THEN '{DigestPrefix}' || encode(sha256(convert_to({quoted}::text, 'UTF8')), 'hex') ELSE {quoted}::text END"
+        : $"CASE WHEN {quoted} IS NULL THEN NULL ELSE {quoted}::text END";
+
     public static bool TryExpression(ColumnInfo column, out string expression, out string reason)
     {
         var quoted = Ident.Quote(column.Name);
@@ -36,7 +47,7 @@ public static class Canonical
         {
             if (column.ElementTypeName is not null && Scalar.Contains(column.ElementTypeName) && column.ElementTypeName is not "float4" and not "float8" and not "bytea")
             {
-                expression = $"CASE WHEN {quoted} IS NULL THEN NULL ELSE {quoted}::text END";
+                expression = TextExpression(quoted, true);
                 reason = "";
                 return true;
             }
@@ -55,13 +66,13 @@ public static class Canonical
                 reason = "";
                 return true;
             case "bytea":
-                expression = $"CASE WHEN {quoted} IS NULL THEN NULL ELSE encode({quoted}, 'hex') END";
+                expression = $"CASE WHEN {quoted} IS NULL THEN NULL WHEN octet_length({quoted}) > {InlineLimit} THEN '{DigestPrefix}' || encode(sha256({quoted}), 'hex') ELSE encode({quoted}, 'hex') END";
                 reason = "";
                 return true;
             default:
                 if (Scalar.Contains(column.TypeName))
                 {
-                    expression = $"CASE WHEN {quoted} IS NULL THEN NULL ELSE {quoted}::text END";
+                    expression = TextExpression(quoted, column.TypeName is "text" or "varchar" or "bpchar" or "json" or "jsonb");
                     reason = "";
                     return true;
                 }

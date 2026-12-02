@@ -7,7 +7,11 @@ namespace PgCompare.Engine;
 
 public static class RepairApplier
 {
-    private static readonly Regex SafeType = new(@"^[A-Za-z][A-Za-z0-9_ ]*(\(\d+(,\s*\d+)?\))?(\[\])?$", RegexOptions.Compiled);
+    // Type names that BindKey writes into SQL text. Accepts what format_type returns: an optional schema qualifier, a plain
+    // or double-quoted type name, an optional precision, an optional "with/without time zone" and array brackets.
+    private static readonly Regex SafeType = new(
+        @"^(?:(?:[A-Za-z_][A-Za-z0-9_]*|""(?:[^""]|"""")+"")\.)?(?:[A-Za-z_][A-Za-z0-9_ ]*|""(?:[^""]|"""")+"")(?:\(\d+(?:,\s*\d+)?\))?(?: with(?:out)? time zone)?(?:\[\])*$",
+        RegexOptions.Compiled);
 
     public static async Task<RepairExecutionReport> ApplyAsync(
         ConnectionProfile sourceProfile,
@@ -60,24 +64,50 @@ public static class RepairApplier
         var order = Order(chosen);
         progress?.Report(new EngineProgress { Phase = "Repair", Detail = "Applying " + order.Count + " action(s)", Total = order.Count });
         var index = 0;
+        var cancelled = false;
         foreach (var action in order)
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            // Cancelling must not throw away the report: earlier actions are already committed.
+            if (cancellationToken.IsCancellationRequested)
+            {
+                cancelled = true;
+                break;
+            }
             index++;
             progress?.Report(new EngineProgress { Phase = "Repair", Detail = action.Title, Completed = index - 1, Total = order.Count });
-            outcomes.Add(await ExecuteAsync(source, destination, action, sourceInventory, scope, cancellationToken));
+            try
+            {
+                outcomes.Add(await ExecuteAsync(source, destination, action, sourceInventory, scope, cancellationToken));
+            }
+            catch (OperationCanceledException)
+            {
+                // Uncommitted work of the running action is rolled back when the destination session is disposed.
+                outcomes.Add(new ActionOutcome
+                {
+                    ActionId = action.Id,
+                    Title = action.Title,
+                    Status = "cancelled",
+                    Notes = { "Cancelled while this action was running. Any uncommitted work was rolled back." },
+                });
+                cancelled = true;
+                break;
+            }
         }
 
-        var partial = outcomes.Any(item => item.Status is "failed" or "conflicted") && outcomes.Any(item => item.Status is "applied" or "partial");
         var failed = outcomes.Count(item => item.Status == "failed");
-        var summary = failed == 0
-            ? "Selected fixes finished. This is not verification — run a fresh comparison."
-            : "Repair finished with failures. Earlier transactions may have committed. Review the outcome list and run a fresh comparison.";
+        var rowProblems = outcomes.Any(item => item.Status == "partial" || item.Failed > 0 || item.Conflicted > 0 || item.Stale > 0);
+        var problems = failed > 0 || rowProblems;
+        var partial = (problems || cancelled) && outcomes.Any(item => item.Status is "applied" or "partial");
+        var summary = cancelled
+            ? "Repair was cancelled. Actions listed as applied were committed before the cancel; the running action was rolled back. Review the outcome list and run a fresh comparison."
+            : problems
+                ? "Repair finished with failures or rows that were not applied. Earlier transactions may have committed. Review the outcome list and run a fresh comparison."
+                : "Selected fixes finished. This is not verification — run a fresh comparison.";
         return new RepairExecutionReport
         {
             StartedAt = started,
             EndedAt = DateTimeOffset.UtcNow,
-            Partial = partial || failed > 0 && outcomes.Any(item => item.Status != "failed"),
+            Partial = partial || cancelled || failed > 0 && outcomes.Any(item => item.Status != "failed"),
             Summary = summary,
             Outcomes = outcomes,
             Notes =
@@ -89,7 +119,7 @@ public static class RepairApplier
         };
     }
 
-    private static List<RepairAction> Order(List<RepairAction> actions)
+    internal static List<RepairAction> Order(List<RepairAction> actions)
     {
         var rank = new Dictionary<RepairKind, int>
         {
@@ -170,22 +200,23 @@ public static class RepairApplier
     {
         var sourceTable = sourceInventory.Tables.First(item => scope.Map(item.Schema) == action.TableSchema && item.Name == action.TableName);
         var columns = sourceTable.Columns.Where(item => item.Generated != "s").OrderBy(item => item.Position).ToList();
-        foreach (var column in columns)
-        {
-            if (!SafeType.IsMatch(column.FormattedType))
-                throw new InvalidOperationException("Refusing to interpolate an unexpected type name: " + column.FormattedType);
-        }
-        var lines = await File.ReadAllLinesAsync(action.SpillFile!, cancellationToken);
-        var rows = lines.Where(line => line.Length > 0)
+        // Stream the spill file: it can hold millions of rows.
+        var rows = File.ReadLines(action.SpillFile!)
+            .Where(line => line.Length > 0)
             .Select(line => JsonSerializer.Deserialize<DataComparer.SpillRow>(line)!)
-            .Where(row => row.Kind == "missing")
-            .ToList();
+            .Where(row => row.Kind == "missing");
+        var keyColumns = rows.FirstOrDefault()?.Keys ?? [];
+        // Only key types are written into SQL text (BindKey), so only they need the type-name check.
+        foreach (var key in keyColumns)
+        {
+            if (!SafeType.IsMatch(key.FormattedType))
+                throw new InvalidOperationException("Refusing to interpolate an unexpected type name: " + key.FormattedType);
+        }
         var always = columns.Any(item => item.Identity == "a");
         var insertColumns = string.Join(", ", columns.Select(item => Ident.Quote(item.Name)));
         var insertValues = string.Join(", ", columns.Select((item, index) => Bind(item, "@v" + index)));
         var overriding = always ? " OVERRIDING SYSTEM VALUE" : "";
         var insertSql = "INSERT INTO " + Ident.Qualify(action.TableSchema!, action.TableName!) + " (" + insertColumns + ")" + overriding + " VALUES (" + insertValues + ")";
-        var keyColumns = rows.FirstOrDefault()?.Keys ?? [];
         var existsSql = "SELECT 1 FROM " + Ident.Qualify(action.TableSchema!, action.TableName!) + " WHERE " + string.Join(" AND ", keyColumns.Select((item, index) => Ident.Quote(item.Name) + " = " + BindKey(item, "@k" + index)));
         var sourceSql = "SELECT " + string.Join(", ", columns.Select(item => Ident.Quote(item.Name))) + " FROM " + Ident.Qualify(sourceTable.Schema, sourceTable.Name) + " WHERE " + string.Join(" AND ", keyColumns.Select((item, index) => Ident.Quote(item.Name) + " = " + BindKey(item, "@k" + index)));
 
@@ -246,16 +277,16 @@ public static class RepairApplier
     private static async Task UpdateAsync(PgSession source, PgSession destination, RepairAction action, DatabaseInventory sourceInventory, CompareScope scope, ActionOutcome outcome, CancellationToken cancellationToken)
     {
         var sourceTable = sourceInventory.Tables.First(item => scope.Map(item.Schema) == action.TableSchema && item.Name == action.TableName);
-        var lines = await File.ReadAllLinesAsync(action.SpillFile!, cancellationToken);
-        var rows = lines.Where(line => line.Length > 0)
+        var rows = File.ReadLines(action.SpillFile!)
+            .Where(line => line.Length > 0)
             .Select(line => JsonSerializer.Deserialize<DataComparer.SpillRow>(line)!)
-            .Where(row => row.Kind == "changed")
-            .ToList();
-        var writable = sourceTable.Columns.Where(item => item.Generated != "s" && rows[0].Keys.All(key => key.Name != item.Name)).OrderBy(item => item.Position).ToList();
-        foreach (var column in sourceTable.Columns)
+            .Where(row => row.Kind == "changed");
+        var keyColumns = rows.First().Keys;
+        var writable = sourceTable.Columns.Where(item => item.Generated != "s" && keyColumns.All(key => key.Name != item.Name)).OrderBy(item => item.Position).ToList();
+        foreach (var key in keyColumns)
         {
-            if (!SafeType.IsMatch(column.FormattedType))
-                throw new InvalidOperationException("Refusing to interpolate an unexpected type name: " + column.FormattedType);
+            if (!SafeType.IsMatch(key.FormattedType))
+                throw new InvalidOperationException("Refusing to interpolate an unexpected type name: " + key.FormattedType);
         }
         foreach (var row in rows)
         {
@@ -264,7 +295,14 @@ public static class RepairApplier
             await save.ExecuteNonQueryAsync(cancellationToken);
             try
             {
-                var sourceSql = "SELECT " + string.Join(", ", writable.Select(item => Ident.Quote(item.Name))) +
+                // Write only the columns that were compared and are guarded by the optimistic check below.
+                var written = writable.Where(item => row.Columns.Any(diff => diff.Column == item.Name)).ToList();
+                if (written.Count == 0)
+                {
+                    await ReleaseAsync(destination.Connection, cancellationToken);
+                    continue;
+                }
+                var sourceSql = "SELECT " + string.Join(", ", written.Select(item => Ident.Quote(item.Name))) +
                                 " FROM " + Ident.Qualify(sourceTable.Schema, sourceTable.Name) +
                                 " WHERE " + string.Join(" AND ", row.Keys.Select((item, index) => Ident.Quote(item.Name) + " = " + BindKey(item, "@k" + index)));
                 await using var read = new NpgsqlCommand(sourceSql, source.Connection) { CommandTimeout = 0 };
@@ -278,11 +316,11 @@ public static class RepairApplier
                     await ReleaseAsync(destination.Connection, cancellationToken);
                     continue;
                 }
-                var values = new object?[writable.Count];
-                for (var i = 0; i < writable.Count; i++) values[i] = reader.IsDBNull(i) ? DBNull.Value : reader.GetValue(i);
+                var values = new object?[written.Count];
+                for (var i = 0; i < written.Count; i++) values[i] = reader.IsDBNull(i) ? DBNull.Value : reader.GetValue(i);
                 await reader.DisposeAsync();
 
-                var sets = writable.Select((item, index) => Ident.Quote(item.Name) + " = @v" + index);
+                var sets = written.Select((item, index) => Ident.Quote(item.Name) + " = @v" + index);
                 var checks = row.Columns.Select((item, index) =>
                 {
                     var column = sourceTable.Columns.First(candidate => candidate.Name == item.Column);
@@ -293,7 +331,7 @@ public static class RepairApplier
                 var updateSql = "UPDATE " + Ident.Qualify(action.TableSchema!, action.TableName!) + " SET " + string.Join(", ", sets) + " WHERE " + where;
                 await using var update = new NpgsqlCommand(updateSql, destination.Connection) { CommandTimeout = 0 };
                 BindKeys(update, row.Keys);
-                for (var i = 0; i < writable.Count; i++) AddValue(update, "v" + i, writable[i], values[i] ?? DBNull.Value);
+                for (var i = 0; i < written.Count; i++) AddValue(update, "v" + i, written[i], values[i] ?? DBNull.Value);
                 for (var i = 0; i < row.Columns.Count; i++)
                     update.Parameters.AddWithValue("o" + i, (object?)row.Columns[i].Destination ?? DBNull.Value);
                 var affected = await update.ExecuteNonQueryAsync(cancellationToken);
@@ -344,6 +382,8 @@ public static class RepairApplier
         var parameter = command.Parameters.AddWithValue(name, value);
         if (column.TypeName == "json") parameter.NpgsqlDbType = NpgsqlDbType.Json;
         if (column.TypeName == "jsonb") parameter.NpgsqlDbType = NpgsqlDbType.Jsonb;
+        // Enum values are read as text. Send them untyped so PostgreSQL infers the enum type from the column.
+        if (column.TypeType == 'e') parameter.NpgsqlDbType = NpgsqlDbType.Unknown;
     }
 
     private static string BindKey(DataComparer.SpillKey key, string parameter) => key.TypeName switch

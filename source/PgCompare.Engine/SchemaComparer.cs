@@ -55,7 +55,9 @@ public static class SchemaComparer
 
     public static string Fingerprint(IEnumerable<Finding> findings)
     {
+        // Sequence values are runtime state that changes with ordinary traffic. They are reported but must not make a plan stale.
         var lines = findings
+            .Where(item => item.ObjectType != "sequence-value")
             .OrderBy(item => item.ObjectId, StringComparer.Ordinal)
             .Select(item => string.Join('\u001f', item.ObjectId, item.Kind, item.SourceDefinition, item.DestinationDefinition));
         var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', lines)));

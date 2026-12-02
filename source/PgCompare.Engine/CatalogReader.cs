@@ -46,6 +46,7 @@ public static class CatalogReader
         var inventory = new DatabaseInventory { Server = session.Identity, Schemas = schemas.ToList() };
         if (schemas.Count == 0) return inventory;
         var connection = session.Connection;
+        await Try(inventory, "schemas", () => ReadExistingSchemasAsync(connection, inventory, schemas, cancellationToken));
         await Try(inventory, "tables", () => ReadTablesAsync(connection, inventory, schemas, cancellationToken));
         await Try(inventory, "columns", () => ReadColumnsAsync(connection, inventory, schemas, cancellationToken));
         await Try(inventory, "constraints", () => ReadConstraintsAsync(connection, inventory, schemas, cancellationToken));
@@ -79,6 +80,23 @@ public static class CatalogReader
         return cmd;
     }
 
+    // Inventory.Schemas starts as the requested names. Replace it with the ones that really exist, so a schema that is
+    // missing on one side is reported as missing instead of silently matching.
+    private static async Task ReadExistingSchemasAsync(NpgsqlConnection connection, DatabaseInventory inventory, IReadOnlyList<string> schemas, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT n.nspname
+            FROM pg_catalog.pg_namespace n
+            WHERE n.nspname = ANY(@schemas)
+            ORDER BY 1
+            """;
+        await using var cmd = Cmd(connection, sql, schemas);
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        var existing = new List<string>();
+        while (await reader.ReadAsync(cancellationToken)) existing.Add(reader.GetString(0));
+        inventory.Schemas = existing;
+    }
+
     private static async Task ReadTablesAsync(NpgsqlConnection connection, DatabaseInventory inventory, IReadOnlyList<string> schemas, CancellationToken cancellationToken)
     {
         const string sql = """
@@ -97,6 +115,7 @@ public static class CatalogReader
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = ANY(@schemas)
               AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid AND d.deptype = 'e')
             ORDER BY 1, 2
             """;
         await using var cmd = Cmd(connection, sql, schemas);
@@ -149,6 +168,7 @@ public static class CatalogReader
               AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
               AND a.attnum > 0
               AND NOT a.attisdropped
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid AND d.deptype = 'e')
             ORDER BY 1, 2, a.attnum
             """;
         await using var cmd = Cmd(connection, sql, schemas);
@@ -204,6 +224,7 @@ public static class CatalogReader
             LEFT JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace
             WHERE n.nspname = ANY(@schemas)
               AND con.contype IN ('p', 'u', 'f', 'c')
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid AND d.deptype = 'e')
             ORDER BY 1, 2, 3
             """;
         await using var cmd = Cmd(connection, sql, schemas);
@@ -251,6 +272,7 @@ public static class CatalogReader
             JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid
             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
             WHERE n.nspname = ANY(@schemas)
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = t.oid AND d.deptype = 'e')
             ORDER BY 1, 2, 3
             """;
         await using var cmd = Cmd(connection, sql, schemas);
@@ -282,6 +304,7 @@ public static class CatalogReader
                    cycle, cache_size::text, last_value::text
             FROM pg_catalog.pg_sequences
             WHERE schemaname = ANY(@schemas)
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.deptype = 'e' AND d.objid = pg_catalog.format('%I.%I', schemaname, sequencename)::pg_catalog.regclass)
             ORDER BY 1, 2
             """;
         await using var cmd = Cmd(connection, sql, schemas);
@@ -347,6 +370,7 @@ public static class CatalogReader
             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
             JOIN pg_catalog.pg_language l ON l.oid = p.prolang
             WHERE n.nspname = ANY(@schemas)
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid = p.oid AND d.deptype = 'e')
             ORDER BY 1, 2, 4
             """;
         await using var cmd = Cmd(connection, sql, schemas);
@@ -377,6 +401,7 @@ public static class CatalogReader
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             WHERE NOT t.tgisinternal
               AND n.nspname = ANY(@schemas)
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid AND d.deptype = 'e')
             ORDER BY 1, 2, 3
             """;
         await using var cmd = Cmd(connection, sql, schemas);
@@ -402,6 +427,7 @@ public static class CatalogReader
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = ANY(@schemas)
               AND c.relkind IN ('v', 'm')
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid AND d.deptype = 'e')
             ORDER BY 1, 2
             """;
         await using var cmd = Cmd(connection, sql, schemas);
@@ -431,6 +457,7 @@ public static class CatalogReader
             JOIN pg_catalog.pg_class c ON c.oid = pol.polrelid
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = ANY(@schemas)
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid AND d.deptype = 'e')
             ORDER BY 1, 2, 3
             """;
         await using var cmd = Cmd(connection, sql, schemas);
@@ -457,6 +484,7 @@ public static class CatalogReader
             JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
             JOIN pg_catalog.pg_enum e ON e.enumtypid = t.oid
             WHERE n.nspname = ANY(@schemas)
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_type'::pg_catalog.regclass AND d.objid = t.oid AND d.deptype = 'e')
             GROUP BY 1, 2
             ORDER BY 1, 2
             """;
