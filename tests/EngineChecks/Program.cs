@@ -284,6 +284,24 @@ await Flow("15. CSV export neutralises formulas but keeps numbers", async () =>
     await Task.CompletedTask;
 });
 
+await Flow("16. PostgreSQL 18 virtual generated columns: rows insert, tables are created (PostgreSQL 18 only)", async () =>
+{
+    var version = int.Parse((await Scalar("h_src", "select current_setting('server_version_num')"))!);
+    if (version < 180000) { Console.WriteLine("  SKIP needs PostgreSQL 18 (this is " + version + ")"); return; }
+    var w = new MigrationWorkspace();
+    await w.ConnectAsync(Profile("h_src"), Profile("h_dst"), ct);
+    await w.CompareSchemaAsync(new CompareScope { Schemas = ["v18"] }, null, ct);
+    await w.CompareDataAsync(new DataCompareOptions { Mode = DataCompareMode.Exact }, null, ct);
+    w.BuildPlan(new RepairBuildOptions());
+    var ids = w.Plan!.Actions.Where(a => a.ApplySupported).Select(a => a.Id).ToList();
+    Console.WriteLine("    " + string.Join(", ", ids));
+    await w.ApplyAsync(new ApplyRequest { Approve = true, ConfirmationDatabase = "h_dst", ActionIds = ids }, null, ct);
+    foreach (var o in w.Repair!.Outcomes) Console.WriteLine($"    {o.ActionId} {o.Status} inserted={o.Inserted} err={Short(o.Error)} notes={Short(string.Join(" | ", o.Notes))}");
+    Check(w.Repair.Outcomes.Count == 2 && w.Repair.Outcomes.All(o => o.Status == "applied"), "insert into v18.t and CREATE TABLE v18.m both applied");
+    Check(await Scalar("h_dst", "select id || ',' || a || ',' || v from v18.t") == "1,5,10", "row stored; the virtual column is computed by the server (1,5,10)");
+    Check(await Scalar("h_dst", "select attgenerated::text from pg_attribute where attrelid = 'v18.m'::regclass and attname = 'v'") == "v", "created table keeps the column as VIRTUAL");
+});
+
 Console.WriteLine(failures == 0 ? "\nALL CHECKS PASSED" : $"\n{failures} CHECK(S) FAILED");
 return failures == 0 ? 0 : 1;
 

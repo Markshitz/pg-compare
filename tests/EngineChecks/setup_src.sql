@@ -47,3 +47,10 @@ create table idx.p(a int not null); create unique index p_a_uq on idx.p(a);
 create table idx.c(a int references idx.p(a));
 create schema vw; create table vw.t(id int primary key); create view vw.v as select * from vw.t;
 revoke execute on function pg_control_system() from public;
+select current_setting('server_version_num')::int >= 180000 as v18 \gset
+\if :v18
+create schema v18;
+create table v18.t(id int primary key, a int, v int generated always as (a * 2) virtual);
+insert into v18.t(id, a) values (1, 5);
+create table v18.m(id int primary key, a int, v int generated always as (a * 2) virtual);
+\endif

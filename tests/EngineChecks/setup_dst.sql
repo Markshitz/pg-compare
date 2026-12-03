@@ -32,3 +32,8 @@ create schema fk; create table fk.parent2(id int); create table fk.child2(a_id i
 create schema idx; create table idx.p(a int not null); create table idx.c(a int);
 create schema vw; create table vw.t(id int primary key); create view vw.v as select * from vw.t;
 revoke execute on function pg_control_system() from public;
+select current_setting('server_version_num')::int >= 180000 as v18 \gset
+\if :v18
+create schema v18;
+create table v18.t(id int primary key, a int, v int generated always as (a * 2) virtual);
+\endif
