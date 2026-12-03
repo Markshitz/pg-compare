@@ -1,0 +1,43 @@
+name: Engine checks
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  engine-checks:
+    name: PostgreSQL ${{ matrix.postgres }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [14, 15, 16, 17, 18]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      HPORT: "5432"
+      PGHOST: 127.0.0.1
+      PGUSER: postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Server version
+        run: psql -Atc "select version()"
+      - name: Build the host
+        run: dotnet build source/PgCompare.Host/PgCompare.Host.csproj -c Release
+      - name: Run the engine checks
+        run: |
+          tests/EngineChecks/reset.sh
+          dotnet run --project tests/EngineChecks -c Release
