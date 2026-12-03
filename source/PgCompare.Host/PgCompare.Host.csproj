@@ -4,7 +4,7 @@
     <AssemblyName>PgCompare.Host</AssemblyName>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Version>1.0.0</Version>
+    <Version>5.3.0</Version>
     <Product>PG Compare</Product>
     <Company>PG Compare</Company>
     <Authors>PG Compare</Authors>

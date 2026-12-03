@@ -3,7 +3,7 @@
     <RootNamespace>PgCompare.Engine</RootNamespace>
     <AssemblyName>PgCompare.Engine</AssemblyName>
     <Description>PostgreSQL schema and data comparison engine. No UI dependency.</Description>
-    <Version>1.0.0</Version>
+    <Version>5.3.0</Version>
     <PgCompareDemo Condition="'$(PgCompareDemo)' == ''">false</PgCompareDemo>
   </PropertyGroup>
   <PropertyGroup Condition="'$(PgCompareDemo)' == 'true'">
